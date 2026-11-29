@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { GoogleGenAI, Type, FunctionCallingConfigMode } from "@google/genai";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { getSql } from "@/lib/db";
 import { nid } from "@/lib/utils";
@@ -10,80 +11,67 @@ import { valueProperty } from "@/lib/atconiz/valuation";
 import { calculateEmi, rentalYield, affordability } from "@/lib/atconiz/finance";
 import { track } from "@/lib/server/notify";
 
-const TOOLS = [
+const MODEL = "gemini-3.5-flash-lite";
+
+const FUNCTION_DECLARATIONS = [
   {
-    type: "function" as const,
-    function: {
-      name: "search_inventory",
-      description: "Search the Atconiz catalog with structured filters. Never invent properties.",
-      parameters: {
-        type: "object",
-        properties: {
-          q: { type: "string" },
-          city: { type: "string" },
-          type: { type: "string" },
-          listingType: { type: "string", enum: ["SALE", "RENT"] },
-          minBeds: { type: "number" },
-          maxPrice: { type: "number" },
-          amenity: { type: "string" },
-        },
+    name: "search_inventory",
+    description: "Search the Atconiz catalog with structured filters. Never invent properties.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        q: { type: Type.STRING },
+        city: { type: Type.STRING },
+        type: { type: Type.STRING },
+        listingType: { type: Type.STRING, enum: ["SALE", "RENT"] },
+        minBeds: { type: Type.NUMBER },
+        maxPrice: { type: Type.NUMBER },
+        amenity: { type: Type.STRING },
       },
     },
   },
   {
-    type: "function" as const,
-    function: {
-      name: "get_property",
-      description: "Fetch one catalog property by id.",
-      parameters: {
-        type: "object",
-        properties: { id: { type: "string" } },
-        required: ["id"],
-      },
+    name: "get_property",
+    description: "Fetch one catalog property by id.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: { id: { type: Type.STRING } },
+      required: ["id"],
     },
   },
   {
-    type: "function" as const,
-    function: {
-      name: "value_property",
-      description: "Run the Atconiz comparable valuation engine for a property id.",
-      parameters: {
-        type: "object",
-        properties: { id: { type: "string" } },
-        required: ["id"],
-      },
+    name: "value_property",
+    description: "Run the Atconiz comparable valuation engine for a property id.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: { id: { type: Type.STRING } },
+      required: ["id"],
     },
   },
   {
-    type: "function" as const,
-    function: {
-      name: "run_calculator",
-      description: "Run EMI, yield, or affordability calculators.",
-      parameters: {
-        type: "object",
-        properties: {
-          kind: { type: "string", enum: ["emi", "yield", "affordability"] },
-          principal: { type: "number" },
-          annualRatePct: { type: "number" },
-          tenureYears: { type: "number" },
-          price: { type: "number" },
-          monthlyRent: { type: "number" },
-          monthlyIncome: { type: "number" },
-          downPayment: { type: "number" },
-        },
-        required: ["kind"],
+    name: "run_calculator",
+    description: "Run EMI, yield, or affordability calculators.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        kind: { type: Type.STRING, enum: ["emi", "yield", "affordability"] },
+        principal: { type: Type.NUMBER },
+        annualRatePct: { type: Type.NUMBER },
+        tenureYears: { type: Type.NUMBER },
+        price: { type: Type.NUMBER },
+        monthlyRent: { type: Type.NUMBER },
+        monthlyIncome: { type: Type.NUMBER },
+        downPayment: { type: Type.NUMBER },
       },
+      required: ["kind"],
     },
   },
   {
-    type: "function" as const,
-    function: {
-      name: "market_snapshot",
-      description: "City-level catalog stats from current inventory only.",
-      parameters: {
-        type: "object",
-        properties: { city: { type: "string" } },
-      },
+    name: "market_snapshot",
+    description: "City-level catalog stats from current inventory only.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: { city: { type: Type.STRING } },
     },
   },
 ];
@@ -189,38 +177,75 @@ async function runTool(name: string, args: Record<string, unknown>): Promise<unk
   return { error: "unknown_tool" };
 }
 
-type ChatMessage = { role: string; content: string | null; tool_calls?: unknown; tool_call_id?: string; name?: string };
+type GeminiPart = {
+  text?: string;
+  functionCall?: { name: string; args?: Record<string, unknown>; id?: string };
+  functionResponse?: { name: string; response: unknown; id?: string };
+};
 
-async function complete(messages: ChatMessage[], withTools: boolean) {
-  const apiKey = process.env.XAI_API_KEY;
-  if (!apiKey) return { ok: false as const, error: "AI is not available in this environment" };
+type GeminiContent = {
+  role: "user" | "model";
+  parts: GeminiPart[];
+};
 
-  const res = await fetch("https://api.x.ai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: "grok-4.5",
-      temperature: 0.4,
-      max_tokens: 900,
-      messages,
-      ...(withTools ? { tools: TOOLS, tool_choice: "auto" } : {}),
-    }),
-  });
-  if (!res.ok) {
-    return { ok: false as const, error: `xAI API error ${res.status}` };
+async function complete(
+  contents: GeminiContent[],
+  systemInstruction: string,
+  withTools: boolean,
+) {
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  if (!apiKey) {
+    return { ok: false as const, error: "AI is not available in this environment (missing GEMINI_API_KEY)" };
   }
-  const body = (await res.json()) as {
-    choices: { message: ChatMessage }[];
-    usage?: { prompt_tokens?: number; completion_tokens?: number };
-  };
-  return {
-    ok: true as const,
-    message: body.choices[0]?.message,
-    usage: body.usage,
-  };
+
+  const ai = new GoogleGenAI({ apiKey });
+
+  try {
+    const response = await ai.models.generateContent({
+      model: MODEL,
+      contents,
+      config: {
+        systemInstruction,
+        temperature: 0.4,
+        maxOutputTokens: 900,
+        ...(withTools
+          ? {
+              tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
+              toolConfig: {
+                functionCallingConfig: {
+                  mode: FunctionCallingConfigMode.AUTO,
+                },
+              },
+            }
+          : {}),
+      },
+    });
+
+    const parts = response.candidates?.[0]?.content?.parts ?? [];
+    const functionCalls = parts
+      .filter((p): p is { functionCall: NonNullable<GeminiPart["functionCall"]> } => !!p.functionCall)
+      .map((p) => p.functionCall!);
+
+    const textParts = parts.filter((p) => p.text).map((p) => p.text!).join("");
+
+    const usage = response.usageMetadata
+      ? {
+          prompt_tokens: response.usageMetadata.promptTokenCount ?? 0,
+          completion_tokens: response.usageMetadata.candidatesTokenCount ?? 0,
+        }
+      : undefined;
+
+    return {
+      ok: true as const,
+      text: textParts || null,
+      functionCalls,
+      modelContent: { role: "model" as const, parts },
+      usage,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false as const, error: `Gemini API error: ${msg}` };
+  }
 }
 
 export const aiChat = createServerFn({ method: "POST" })
@@ -267,7 +292,7 @@ export const aiChat = createServerFn({ method: "POST" })
     const all = await fetchAllActive();
     const focus = data.propertyId ? all.find((p) => p.id === data.propertyId) : null;
 
-    const system = [
+    const systemInstruction = [
       "You are Atconiz Intelligence, a private real-estate research copilot.",
       "Only discuss properties that exist in tool results or the provided catalog context.",
       "Never invent listings, prices, schools, commute times, or legal facts.",
@@ -281,54 +306,57 @@ export const aiChat = createServerFn({ method: "POST" })
         : `Catalog size: ${all.length} active reference listings.`,
     ].join("\n");
 
-    const messages: ChatMessage[] = [
-      { role: "system", content: system },
-      ...history.map((m) => ({ role: m.role, content: m.content })),
-      { role: "user", content: data.message },
-    ];
+    // Build Gemini contents from history (user/assistant only)
+    const contents: GeminiContent[] = [];
+    for (const m of history) {
+      if (m.role === "user") {
+        contents.push({ role: "user", parts: [{ text: m.content }] });
+      } else if (m.role === "assistant") {
+        contents.push({ role: "model", parts: [{ text: m.content }] });
+      }
+    }
+    contents.push({ role: "user", parts: [{ text: data.message }] });
 
     await sql`
       insert into ai_messages (id, conversation_id, role, content)
       values (${nid("msg")}, ${conversationId}, ${"user"}, ${data.message})
     `;
 
-    let result = await complete(messages, true);
+    let result = await complete(contents, systemInstruction, true);
     if (!result.ok) return { ok: false as const, error: result.error, conversationId };
 
-    const toolCalls = (result.message?.tool_calls ?? []) as Array<{
-      id: string;
-      function: { name: string; arguments: string };
-    }>;
+    const toolCalls = result.functionCalls ?? [];
 
     if (toolCalls.length) {
-      messages.push(result.message as ChatMessage);
+      // Append model turn with function calls
+      contents.push(result.modelContent);
+
+      const responseParts: GeminiPart[] = [];
       for (const call of toolCalls.slice(0, 4)) {
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
-        } catch {
-          args = {};
-        }
-        const out = await runTool(call.function.name, args);
-        messages.push({
-          role: "tool",
-          tool_call_id: call.id,
-          name: call.function.name,
-          content: JSON.stringify(out).slice(0, 8000),
+        const args = (call.args ?? {}) as Record<string, unknown>;
+        const out = await runTool(call.name, args);
+        responseParts.push({
+          functionResponse: {
+            name: call.name,
+            response: out,
+            id: call.id,
+          },
         });
       }
-      result = await complete(messages, false);
+      contents.push({ role: "user", parts: responseParts });
+
+      result = await complete(contents, systemInstruction, false);
       if (!result.ok) return { ok: false as const, error: result.error, conversationId };
     }
 
-    const text = result.message?.content ?? "I could not complete that request.";
+    const text = result.text ?? "I could not complete that request.";
     await sql`
       insert into ai_messages (id, conversation_id, role, content, metadata)
-      values (${nid("msg")}, ${conversationId}, ${"assistant"}, ${text}, ${JSON.stringify({ model: "grok-4.5" })}::jsonb)
+      values (${nid("msg")}, ${conversationId}, ${"assistant"}, ${text}, ${JSON.stringify({ model: MODEL })}::jsonb)
     `;
     await sql`
       insert into ai_usage (id, user_id, model, tokens_in, tokens_out)
-      values (${nid("use")}, ${context.userId}, ${"grok-4.5"}, ${result.usage?.prompt_tokens ?? 0}, ${result.usage?.completion_tokens ?? 0})
+      values (${nid("use")}, ${context.userId}, ${MODEL}, ${result.usage?.prompt_tokens ?? 0}, ${result.usage?.completion_tokens ?? 0})
     `;
     await sql`update ai_conversations set updated_at = now() where id = ${conversationId} and user_id = ${context.userId}`;
     await track({ userId: context.userId, name: "ai_chat", payload: { conversationId } });
