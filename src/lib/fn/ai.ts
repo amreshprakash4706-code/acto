@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { GoogleGenAI, Type, FunctionCallingConfigMode } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { getSql } from "@/lib/db";
 import { nid } from "@/lib/utils";
@@ -13,20 +13,21 @@ import { track } from "@/lib/server/notify";
 
 const MODEL = "gemini-3.5-flash-lite";
 
+/** Plain JSON-schema style declarations — works across @google/genai versions. */
 const FUNCTION_DECLARATIONS = [
   {
     name: "search_inventory",
     description: "Search the Atconiz catalog with structured filters. Never invent properties.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
-        q: { type: Type.STRING },
-        city: { type: Type.STRING },
-        type: { type: Type.STRING },
-        listingType: { type: Type.STRING, enum: ["SALE", "RENT"] },
-        minBeds: { type: Type.NUMBER },
-        maxPrice: { type: Type.NUMBER },
-        amenity: { type: Type.STRING },
+        q: { type: "string", description: "Free-text query" },
+        city: { type: "string" },
+        type: { type: "string" },
+        listingType: { type: "string", enum: ["SALE", "RENT"] },
+        minBeds: { type: "number" },
+        maxPrice: { type: "number" },
+        amenity: { type: "string" },
       },
     },
   },
@@ -34,8 +35,8 @@ const FUNCTION_DECLARATIONS = [
     name: "get_property",
     description: "Fetch one catalog property by id.",
     parameters: {
-      type: Type.OBJECT,
-      properties: { id: { type: Type.STRING } },
+      type: "object",
+      properties: { id: { type: "string" } },
       required: ["id"],
     },
   },
@@ -43,8 +44,8 @@ const FUNCTION_DECLARATIONS = [
     name: "value_property",
     description: "Run the Atconiz comparable valuation engine for a property id.",
     parameters: {
-      type: Type.OBJECT,
-      properties: { id: { type: Type.STRING } },
+      type: "object",
+      properties: { id: { type: "string" } },
       required: ["id"],
     },
   },
@@ -52,16 +53,16 @@ const FUNCTION_DECLARATIONS = [
     name: "run_calculator",
     description: "Run EMI, yield, or affordability calculators.",
     parameters: {
-      type: Type.OBJECT,
+      type: "object",
       properties: {
-        kind: { type: Type.STRING, enum: ["emi", "yield", "affordability"] },
-        principal: { type: Type.NUMBER },
-        annualRatePct: { type: Type.NUMBER },
-        tenureYears: { type: Type.NUMBER },
-        price: { type: Type.NUMBER },
-        monthlyRent: { type: Type.NUMBER },
-        monthlyIncome: { type: Type.NUMBER },
-        downPayment: { type: Type.NUMBER },
+        kind: { type: "string", enum: ["emi", "yield", "affordability"] },
+        principal: { type: "number" },
+        annualRatePct: { type: "number" },
+        tenureYears: { type: "number" },
+        price: { type: "number" },
+        monthlyRent: { type: "number" },
+        monthlyIncome: { type: "number" },
+        downPayment: { type: "number" },
       },
       required: ["kind"],
     },
@@ -70,8 +71,8 @@ const FUNCTION_DECLARATIONS = [
     name: "market_snapshot",
     description: "City-level catalog stats from current inventory only.",
     parameters: {
-      type: Type.OBJECT,
-      properties: { city: { type: Type.STRING } },
+      type: "object",
+      properties: { city: { type: "string" } },
     },
   },
 ];
@@ -195,7 +196,11 @@ async function complete(
 ) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   if (!apiKey) {
-    return { ok: false as const, error: "AI is not available in this environment (missing GEMINI_API_KEY)" };
+    return {
+      ok: false as const,
+      error:
+        "AI is not configured. Set GEMINI_API_KEY in Vercel → Project Settings → Environment Variables, then redeploy.",
+    };
   }
 
   const ai = new GoogleGenAI({ apiKey });
@@ -211,27 +216,32 @@ async function complete(
         ...(withTools
           ? {
               tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
-              toolConfig: {
-                functionCallingConfig: {
-                  mode: FunctionCallingConfigMode.AUTO,
-                },
-              },
             }
           : {}),
       },
     });
 
-    const parts = response.candidates?.[0]?.content?.parts ?? [];
-    const functionCalls = parts
-      .filter((p): p is { functionCall: NonNullable<GeminiPart["functionCall"]> } => !!p.functionCall)
-      .map((p) => p.functionCall!);
+    const rawParts = response.candidates?.[0]?.content?.parts ?? [];
+    const helperCalls = (response as { functionCalls?: Array<{ name: string; args?: Record<string, unknown>; id?: string }> })
+      .functionCalls;
+    const functionCalls =
+      helperCalls && helperCalls.length > 0
+        ? helperCalls
+        : rawParts
+            .filter((p): p is { functionCall: NonNullable<GeminiPart["functionCall"]> } => !!p.functionCall)
+            .map((p) => p.functionCall!);
 
-    const textParts = parts.filter((p) => p.text).map((p) => p.text!).join("");
+    const helperText = (response as { text?: string }).text;
+    const textParts =
+      typeof helperText === "string" && helperText.length > 0
+        ? helperText
+        : rawParts.filter((p) => p.text).map((p) => p.text!).join("");
 
-    const usage = response.usageMetadata
+    const usageMeta = response.usageMetadata;
+    const usage = usageMeta
       ? {
-          prompt_tokens: response.usageMetadata.promptTokenCount ?? 0,
-          completion_tokens: response.usageMetadata.candidatesTokenCount ?? 0,
+          prompt_tokens: usageMeta.promptTokenCount ?? 0,
+          completion_tokens: usageMeta.candidatesTokenCount ?? 0,
         }
       : undefined;
 
@@ -239,11 +249,32 @@ async function complete(
       ok: true as const,
       text: textParts || null,
       functionCalls,
-      modelContent: { role: "model" as const, parts },
+      modelContent: {
+        role: "model" as const,
+        parts: rawParts.length
+          ? rawParts
+          : functionCalls.length
+            ? functionCalls.map((c) => ({ functionCall: c }))
+            : textParts
+              ? [{ text: textParts }]
+              : [],
+      },
       usage,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (/API key|PERMISSION|401|403/i.test(msg)) {
+      return {
+        ok: false as const,
+        error: "Gemini rejected the API key. Check GEMINI_API_KEY in Vercel env vars.",
+      };
+    }
+    if (/not found|model/i.test(msg) && /gemini/i.test(msg)) {
+      return {
+        ok: false as const,
+        error: `Gemini model error: ${msg}. Confirm model id gemini-3.5-flash-lite is available for your key.`,
+      };
+    }
     return { ok: false as const, error: `Gemini API error: ${msg}` };
   }
 }
@@ -258,110 +289,116 @@ export const aiChat = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
-    const used = await sql<{ c: number }>`
-      select count(*)::int as c from ai_usage
-      where user_id = ${context.userId} and created_at > now() - interval '1 day'
-    `;
-    if ((used[0]?.c ?? 0) >= 40) {
-      return { ok: false as const, error: "Daily AI allowance reached. Try again tomorrow." };
-    }
-
-    let conversationId = data.conversationId;
-    if (conversationId) {
-      const own = await sql<{ id: string }>`
-        select id from ai_conversations where id = ${conversationId} and user_id = ${context.userId} limit 1
+    try {
+      const sql = await getSql();
+      const used = await sql<{ c: number }>`
+        select count(*)::int as c from ai_usage
+        where user_id = ${context.userId} and created_at > now() - interval '1 day'
       `;
-      if (!own[0]) conversationId = undefined;
-    }
-    if (!conversationId) {
-      conversationId = nid("convo");
+      if ((used[0]?.c ?? 0) >= 40) {
+        return { ok: false as const, error: "Daily AI allowance reached. Try again tomorrow." };
+      }
+
+      let conversationId = data.conversationId;
+      if (conversationId) {
+        const own = await sql<{ id: string }>`
+          select id from ai_conversations where id = ${conversationId} and user_id = ${context.userId} limit 1
+        `;
+        if (!own[0]) conversationId = undefined;
+      }
+      if (!conversationId) {
+        conversationId = nid("convo");
+        await sql`
+          insert into ai_conversations (id, user_id, title)
+          values (${conversationId}, ${context.userId}, ${data.message.slice(0, 72)})
+        `;
+      }
+
+      const history = await sql<{ role: string; content: string }>`
+        select role, content from ai_messages
+        where conversation_id = ${conversationId}
+        order by created_at asc
+        limit 16
+      `;
+
+      const all = await fetchAllActive();
+      const focus = data.propertyId ? all.find((p) => p.id === data.propertyId) : null;
+
+      const systemInstruction = [
+        "You are Atconiz Intelligence, a private real-estate research copilot.",
+        "Only discuss properties that exist in tool results or the provided catalog context.",
+        "Never invent listings, prices, schools, commute times, or legal facts.",
+        "If inventory is empty for a query, say so and suggest relaxing filters.",
+        "Catalog records marked SEED_DEVELOPMENT or REFERENCE are demonstration inventory — label them as reference catalog, never as verified live market listings.",
+        "Valuation numbers must come from the value_property tool. Label them as model estimates with confidence.",
+        "You cannot book viewings or send email yourself — you may draft what the user should confirm in the app.",
+        "Be concise, editorial, and precise. No emoji.",
+        focus
+          ? `Focused property: ${JSON.stringify(compactProperty(focus))}`
+          : `Catalog size: ${all.length} active reference listings.`,
+      ].join("\n");
+
+      const contents: GeminiContent[] = [];
+      for (const m of history) {
+        if (m.role === "user") {
+          contents.push({ role: "user", parts: [{ text: m.content }] });
+        } else if (m.role === "assistant") {
+          contents.push({ role: "model", parts: [{ text: m.content }] });
+        }
+      }
+      contents.push({ role: "user", parts: [{ text: data.message }] });
+
       await sql`
-        insert into ai_conversations (id, user_id, title)
-        values (${conversationId}, ${context.userId}, ${data.message.slice(0, 72)})
+        insert into ai_messages (id, conversation_id, role, content)
+        values (${nid("msg")}, ${conversationId}, ${"user"}, ${data.message})
       `;
-    }
 
-    const history = await sql<{ role: string; content: string }>`
-      select role, content from ai_messages
-      where conversation_id = ${conversationId}
-      order by created_at asc
-      limit 16
-    `;
-
-    const all = await fetchAllActive();
-    const focus = data.propertyId ? all.find((p) => p.id === data.propertyId) : null;
-
-    const systemInstruction = [
-      "You are Atconiz Intelligence, a private real-estate research copilot.",
-      "Only discuss properties that exist in tool results or the provided catalog context.",
-      "Never invent listings, prices, schools, commute times, or legal facts.",
-      "If inventory is empty for a query, say so and suggest relaxing filters.",
-      "Catalog records marked SEED_DEVELOPMENT or REFERENCE are demonstration inventory — label them as reference catalog, never as verified live market listings.",
-      "Valuation numbers must come from the value_property tool. Label them as model estimates with confidence.",
-      "You cannot book viewings or send email yourself — you may draft what the user should confirm in the app.",
-      "Be concise, editorial, and precise. No emoji.",
-      focus
-        ? `Focused property: ${JSON.stringify(compactProperty(focus))}`
-        : `Catalog size: ${all.length} active reference listings.`,
-    ].join("\n");
-
-    // Build Gemini contents from history (user/assistant only)
-    const contents: GeminiContent[] = [];
-    for (const m of history) {
-      if (m.role === "user") {
-        contents.push({ role: "user", parts: [{ text: m.content }] });
-      } else if (m.role === "assistant") {
-        contents.push({ role: "model", parts: [{ text: m.content }] });
-      }
-    }
-    contents.push({ role: "user", parts: [{ text: data.message }] });
-
-    await sql`
-      insert into ai_messages (id, conversation_id, role, content)
-      values (${nid("msg")}, ${conversationId}, ${"user"}, ${data.message})
-    `;
-
-    let result = await complete(contents, systemInstruction, true);
-    if (!result.ok) return { ok: false as const, error: result.error, conversationId };
-
-    const toolCalls = result.functionCalls ?? [];
-
-    if (toolCalls.length) {
-      // Append model turn with function calls
-      contents.push(result.modelContent);
-
-      const responseParts: GeminiPart[] = [];
-      for (const call of toolCalls.slice(0, 4)) {
-        const args = (call.args ?? {}) as Record<string, unknown>;
-        const out = await runTool(call.name, args);
-        responseParts.push({
-          functionResponse: {
-            name: call.name,
-            response: out,
-            id: call.id,
-          },
-        });
-      }
-      contents.push({ role: "user", parts: responseParts });
-
-      result = await complete(contents, systemInstruction, false);
+      let result = await complete(contents, systemInstruction, true);
       if (!result.ok) return { ok: false as const, error: result.error, conversationId };
+
+      const toolCalls = result.functionCalls ?? [];
+
+      if (toolCalls.length) {
+        contents.push(result.modelContent);
+
+        const responseParts: GeminiPart[] = [];
+        for (const call of toolCalls.slice(0, 4)) {
+          const args = (call.args ?? {}) as Record<string, unknown>;
+          const out = await runTool(call.name, args);
+          responseParts.push({
+            functionResponse: {
+              name: call.name,
+              response: out,
+              id: call.id,
+            },
+          });
+        }
+        contents.push({ role: "user", parts: responseParts });
+
+        result = await complete(contents, systemInstruction, false);
+        if (!result.ok) return { ok: false as const, error: result.error, conversationId };
+      }
+
+      const text = result.text ?? "I could not complete that request.";
+      await sql`
+        insert into ai_messages (id, conversation_id, role, content, metadata)
+        values (${nid("msg")}, ${conversationId}, ${"assistant"}, ${text}, ${JSON.stringify({ model: MODEL })}::jsonb)
+      `;
+      await sql`
+        insert into ai_usage (id, user_id, model, tokens_in, tokens_out)
+        values (${nid("use")}, ${context.userId}, ${MODEL}, ${result.usage?.prompt_tokens ?? 0}, ${result.usage?.completion_tokens ?? 0})
+      `;
+      await sql`update ai_conversations set updated_at = now() where id = ${conversationId} and user_id = ${context.userId}`;
+      await track({ userId: context.userId, name: "ai_chat", payload: { conversationId } });
+
+      return { ok: true as const, text, conversationId };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "Unauthorized" || /unauthorized/i.test(msg)) {
+        return { ok: false as const, error: "Sign in required to use Atconiz AI." };
+      }
+      return { ok: false as const, error: `Server error: ${msg}` };
     }
-
-    const text = result.text ?? "I could not complete that request.";
-    await sql`
-      insert into ai_messages (id, conversation_id, role, content, metadata)
-      values (${nid("msg")}, ${conversationId}, ${"assistant"}, ${text}, ${JSON.stringify({ model: MODEL })}::jsonb)
-    `;
-    await sql`
-      insert into ai_usage (id, user_id, model, tokens_in, tokens_out)
-      values (${nid("use")}, ${context.userId}, ${MODEL}, ${result.usage?.prompt_tokens ?? 0}, ${result.usage?.completion_tokens ?? 0})
-    `;
-    await sql`update ai_conversations set updated_at = now() where id = ${conversationId} and user_id = ${context.userId}`;
-    await track({ userId: context.userId, name: "ai_chat", payload: { conversationId } });
-
-    return { ok: true as const, text, conversationId };
   });
 
 export const listConversations = createServerFn({ method: "GET" })
