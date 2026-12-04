@@ -1,4 +1,4 @@
-const { GoogleGenAI } = require("@google/genai");
+import { GoogleGenAI } from "@google/genai";
 
 /**
  * Atconiz AI chat endpoint (serverless / Vercel).
@@ -17,10 +17,10 @@ const { GoogleGenAI } = require("@google/genai");
 // Current supported production models (verified Aug 2026 against ai.google.dev)
 // Prefer latest stable Flash for cost/latency balance; cascade for resilience.
 const MODELS = [
-  "gemini-3.7-flash",
-  "gemini-3.6-flash",
-  "gemini-3.5-flash",
-  "gemini-2.5-flash",
+  "gemini-3.5-flash-lite",
+  
+  "gemini-3.8-flash",
+  "gemini-4-hydrogen",
 ];
 
 const MAX_MESSAGE_LENGTH = 2000;
@@ -199,7 +199,7 @@ function isPermanentError(err) {
   return false;
 }
 
-module.exports = async (req, res) => {
+export default async function handler(req, res) {
   setSecurityHeaders(res);
 
   if (req.method === "OPTIONS") {
@@ -338,4 +338,4 @@ module.exports = async (req, res) => {
   } finally {
     if (rateHandle?.ok) releaseConcurrent(ip);
   }
-};
+}

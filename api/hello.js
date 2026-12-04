@@ -1,7 +1,7 @@
 /**
  * Lightweight health check. No secrets, no model config, no env leakage.
  */
-module.exports = (req, res) => {
+export default function handler(req, res) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Cache-Control", "no-store");
   res.status(200).json({
@@ -9,4 +9,4 @@ module.exports = (req, res) => {
     service: "atconiz",
     time: new Date().toISOString(),
   });
-};
+}
